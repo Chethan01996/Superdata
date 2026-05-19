@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WinGo Dual Collector</title>
+    <style>
+        body { font-family: Arial; padding: 20px; }
+        button { margin: 5px; padding: 10px; cursor: pointer; border: 1px solid #ccc; background: #f0f0f0; }
+        button:hover { background: #e0e0e0; }
+        
+        /* Keep Awake Button Styling */
+        #wakeBtn { 
+            background-color: #222; 
+            color: #ff9800; 
+            border: 2px solid #ff9800; 
+            font-weight: bold;
+        }
+        #wakeBtn.active { 
+            background-color: #ff9800; 
+            color: #000; 
+        }
+
+        table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+        th, td { border: 1px solid #ccc; padding: 5px; text-align: center; }
+        .container { display: flex; gap: 20px; }
+        .box { width: 50%; }
+        #status { font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<h2>🚀 WinGo Dual Auto Collector</h2>
+
+<button onclick="startBot()">▶ Start</button> 
+<button onclick="stopBot()">Stop</button> 
+<button onclick="clearAll()">🧹 Clear All</button>
+<button id="wakeBtn" onclick="toggleWakeLock()">🔆 Keep Awake: OFF</button>
+
+<br><br>
+
+<button onclick="downloadCSV('30S')">⬇ Download 30S</button> 
+<button onclick="downloadCSV('1M')">⬇ Download 1M</button>
+
+<p>Status: <span id="status">Stopped</span></p>
+
+<div class="container">
+    <div class="box">
+        <h3>⏱ 30 Seconds</h3>
+        <p>Total: <span id="count30">0</span></p>
+        <table>
+            <thead>
+                <tr><th>Issue</th><th>Number</th><th>Color</th><th>Premium</th></tr>
+            </thead>
+            <tbody id="table30"></tbody>
+        </table>
+    </div>
+
+    <div class="box">
+        <h3>⏱ 1 Minute</h3>
+        <p>Total: <span id="count1m">0</span></p>
+        <table>
+            <thead>
+                <tr><th>Issue</th><th>Number</th><th>Color</th><th>Premium</th></tr>
+            </thead>
+            <tbody id="table1m"></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+let interval = null;
+let store30 = {};
+let store1m = {};
+let wakeLock = null;
+let keepAwakeEnabled = false;
+
+// ---------------- WAKE LOCK LOGIC ----------------
+async function toggleWakeLock() {
+    const btn = document.getElementById('wakeBtn');
+    if (!keepAwakeEnabled) {
+        keepAwakeEnabled = true;
+        btn.innerText = "🔆 Keep Awake: ON";
+        btn.classList.add('active');
+        requestWakeLock();
+    } else {
+        keepAwakeEnabled = false;
+        btn.innerText = "🔆 Keep Awake: OFF";
+        btn.classList.remove('active');
+        releaseWakeLock();
+    }
+}
+
+async function requestWakeLock() {
+    if (!keepAwakeEnabled || !('wakeLock' in navigator)) return;
+    try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        console.log("Wake Lock is active");
+        
+        // If it releases (e.g. tab switches), re-request when returning
+        wakeLock.addEventListener('release', () => {
+            console.log("Wake Lock released");
+        });
+    } catch (err) {
+        console.error(`${err.name}, ${err.message}`);
+    }
+}
+
+function releaseWakeLock() {
+    if (wakeLock !== null) {
+        wakeLock.release();
+        wakeLock = null;
+    }
+}
+
+// ---------------- VISIBILITY API ----------------
+// When you return to the tab, immediately fetch data to "catch up"
+document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible') {
+        console.log("Tab focused - Catching up data...");
+        if (interval) runFetch(); // Only if bot is running
+        if (keepAwakeEnabled) requestWakeLock(); // Re-enable lock if it dropped
+    }
+});
+
+// ---------------- FETCH ----------------
+async function fetchData(url, store, tableId, countId) {
+    try {
+        let res = await fetch(url + "?ts=" + Date.now());
+        let json = await res.json();
+        let list = json.data.list;
+
+        let newAdded = 0;
+        list.forEach(item => {
+            let id = item.issueNumber;
+            if (!store[id]) {
+                store[id] = item;
+                newAdded++;
+            }
+        });
+
+        if (newAdded > 0) {
+            updateTable(store, tableId, countId);
+            detectGaps(store);
+        }
+    } catch (e) {
+        console.log("Error:", e);
+    }
+}
+
+// ---------------- UPDATE TABLE ----------------
+function updateTable(store, tableId, countId) {
+    let tbody = document.getElementById(tableId);
+    tbody.innerHTML = "";
+
+    let sorted = Object.values(store)
+        .sort((a, b) => Number(b.issueNumber) - Number(a.issueNumber))
+        .slice(0, 20);
+
+    sorted.forEach(row => {
+        let last5 = String(row.issueNumber).slice(-5);
+        let tr = `<tr>
+            <td>${last5}</td>
+            <td>${row.number}</td>
+            <td>${row.color}</td>
+            <td>${row.premium}</td>
+        </tr>`;
+        tbody.innerHTML += tr;
+    });
+
+    document.getElementById(countId).innerText = Object.keys(store).length;
+}
+
+// ---------------- GAP DETECTION ----------------
+function detectGaps(store) {
+    let arr = Object.values(store)
+        .map(x => Number(x.issueNumber))
+        .sort((a, b) => a - b);
+
+    for (let i = 1; i < arr.length; i++) {
+        if (arr[i] - arr[i - 1] > 1) {
+            console.log("⚠️ Missing/delayed:", arr[i - 1], "→", arr[i]);
+        }
+    }
+}
+
+// ---------------- START ----------------
+function startBot() {
+    if (interval) return;
+    document.getElementById("status").innerText = "Running";
+    runFetch();
+    interval = setInterval(runFetch, 3000);
+    
+    // Auto-request lock if the button was already toggled ON
+    if (keepAwakeEnabled) requestWakeLock();
+}
+
+// ---------------- STOP ----------------
+function stopBot() {
+    clearInterval(interval);
+    interval = null;
+    document.getElementById("status").innerText = "Stopped";
+    releaseWakeLock(); // Release lock when bot stops to save battery
+}
+
+// ---------------- MAIN LOOP ----------------
+function runFetch() {
+    fetchData(
+        "https://draw.ar-lottery01.com/WinGo/WinGo_30S/GetHistoryIssuePage.json",
+        store30,
+        "table30",
+        "count30"
+    );
+
+    fetchData(
+        "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json",
+        store1m,
+        "table1m",
+        "count1m"
+    );
+}
+
+// ---------------- CLEAR ----------------
+function clearAll() {
+    store30 = {};
+    store1m = {};
+    updateTable(store30, "table30", "count30");
+    updateTable(store1m, "table1m", "count1m");
+}
+
+// ---------------- DOWNLOAD ----------------
+function downloadCSV(type) {
+    let store = type === "30S" ? store30 : store1m;
+    let rows = Object.values(store);
+    let csv = "IssueLast5,Number,Color,Premium\n";
+
+    rows.forEach(r => {
+        let last5 = String(r.issueNumber).slice(-5);
+        csv += `"${last5}","${r.number}","${r.color}","${r.premium}"\n`;
+    });
+
+    let blob = new Blob([csv], { type: "text/csv" });
+    let a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "wingo_" + type + ".csv";
+    a.click();
+}
+</script>
+
+</body>
+</html>
